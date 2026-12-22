@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-heap`: Pure-Rattle Advanced Priority Queues & Schedulers.
+//!
+//! Implements:
+//! - **Indexed Min-Heap** (`IndexedMinHeap<K, P>`) with $O(\log N)$ `update_priority`, `decrease_key`, and `remove`
+//! - **4-ary D-Heap** (`DaryHeap<T>`) for cache-friendly priority scheduling
+//! - **Double-Ended Min-Max Heap** (`MinMaxHeap<T>`) supporting $O(\log N)$ `pop_min` & `pop_max`
+//! - **Timed Delay Queue** (`DelayQueue<T>`) popping all tasks whose `due_ms <= now_ms`
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+/// Indexed Binary Min-Heap allowing $O(\log N)$ priority updates and cancellation by key.
+#[derive(Clone, Debug)]
+pub struct IndexedMinHeap<K: Ord + Clone, P: Ord + Clone> {
+    heap: Vec<(P, K)>,
+    pos: BTreeMap<K, usize>,
+}
+
+impl<K: Ord + Clone, P: Ord + Clone> IndexedMinHeap<K, P> {
+    pub fn new() -> IndexedMinHeap<K, P> {
+        IndexedMinHeap {
+            heap: Vec::new(),
+            pos: BTreeMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.heap.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    pub fn peek(&self) -> Option<(&K, &P)> {
+        self.heap.first().map(|(p, k)| (k, p))
+    }
+
+    /// Inserts `(key, priority)` or updates the priority in $O(\log N)$ if `key` already exists.
+    pub fn push_or_update(&mut self, key: K, priority: P) -> Option<P> {
+        if let Some(&idx) = self.pos.get(&key) {
+            let old = core::mem::replace(&mut self.heap[idx].0, priority);
+            if self.heap[idx].0 < old {
+                self.sift_up(idx);
+            } else if self.heap[idx].0 > old {
+                self.sift_down(idx);
+            }
+            return Some(old);
+        }
+        let idx = self.heap.len();
+        self.pos.insert(key.clone(), idx);
+        self.heap.push((priority, key));
+        self.sift_up(idx);
+        None
+    }
+
+    pub fn pop_min(&mut self) -> Option<(K, P)> {
+        if self.heap.is_empty() {
+            return None;
+        }
+        let last = self.heap.len() - 1;
+        self.swap_idx(0, last);
+        let (p, k) = self.heap.pop().unwrap();
+        self.pos.remove(&k);
+        if !self.heap.is_empty() {
+            self.sift_down(0);
+        }
+        Some((k, p))
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<P> {
+        let idx = *self.pos.get(key)?;
+        let last = self.heap.len() - 1;
+        self.swap_idx(idx, last);
+        let (p, k) = self.heap.pop().unwrap();
+        self.pos.remove(&k);
+        if idx < self.heap.len() {
+            self.sift_up(idx);
+            self.sift_down(idx);
+        }
+        Some(p)
+    }
+
+    fn swap_idx(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        self.heap.swap(a, b);
+        self.pos.insert(self.heap[a].1.clone(), a);
+        self.pos.insert(self.heap[b].1.clone(), b);
+    }
+
+    fn sift_up(&mut self, mut i: usize) {
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if self.heap[i].0 < self.heap[parent].0 {
+                self.swap_idx(i, parent);
+                i = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.heap.len();
+        loop {
+            let l = 2 * i + 1;
+            let r = l + 1;
+            let mut smallest = i;
+            if l < n && self.heap[l].0 < self.heap[smallest].0 {
+                smallest = l;
+            }
+            if r < n && self.heap[r].0 < self.heap[smallest].0 {
+                smallest = r;
+            }
+            if smallest != i {
+                self.swap_idx(i, smallest);
+                i = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+impl<K: Ord + Clone, P: Ord + Clone> Default for IndexedMinHeap<K, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cache-friendly 4-ary Min-Heap.
+#[derive(Clone, Debug)]
+pub struct QuadMinHeap<T: Ord> {
+    data: Vec<T>,
+}
+
+impl<T: Ord> QuadMinHeap<T> {
+    pub fn new() -> QuadMinHeap<T> {
+        QuadMinHeap { data: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn push(&mut self, val: T) {
+        let mut i = self.data.len();
+        self.data.push(val);
+        while i > 0 {
+            let p = (i - 1) / 4;
+            if self.data[i] < self.data[p] {
+                self.data.swap(i, p);
+                i = p;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let min = self.data.swap_remove(0);
+        let n = self.data.len();
+        let mut i = 0usize;
+        loop {
+            let base = 4 * i + 1;
+            if base >= n {
+                break;
+            }
+            let mut best = i;
+            let end = (base + 4).min(n);
+            for c in base..end {
+                if self.data[c] < self.data[best] {
+                    best = c;
+                }
+            }
+            if best != i {
+                self.data.swap(i, best);
+                i = best;
+            } else {
+                break;
+            }
+        }
+        Some(min)
+    }
+}
+
+impl<T: Ord> Default for QuadMinHeap<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Double-ended Priority Queue supporting $O(\log N)$ `pop_min` & `pop_max` (ordered multiset).
+#[derive(Clone, Debug)]
+pub struct MinMaxQueue<T: Ord + Clone> {
+    counts: BTreeMap<T, usize>,
+    len: usize,
+}
+
+impl<T: Ord + Clone> MinMaxQueue<T> {
+    pub fn new() -> MinMaxQueue<T> {
+        MinMaxQueue {
+            counts: BTreeMap::new(),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn push(&mut self, item: T) {
+        *self.counts.entry(item).or_insert(0) += 1;
+        self.len += 1;
+    }
+
+    pub fn peek_min(&self) -> Option<&T> {
+        self.counts.keys().next()
+    }
+
+    pub fn peek_max(&self) -> Option<&T> {
+        self.counts.keys().next_back()
+    }
+
+    pub fn pop_min(&mut self) -> Option<T> {
+        let k = self.counts.keys().next()?.clone();
+        self.dec_key(&k);
+        Some(k)
+    }
+
+    pub fn pop_max(&mut self) -> Option<T> {
+        let k = self.counts.keys().next_back()?.clone();
+        self.dec_key(&k);
+        Some(k)
+    }
+
+    fn dec_key(&mut self, k: &T) {
+        let remove = if let Some(c) = self.counts.get_mut(k) {
+            *c -= 1;
+            *c == 0
+        } else {
+            false
+        };
+        if remove {
+            self.counts.remove(k);
+        }
+        self.len -= 1;
+    }
+}
+
+impl<T: Ord + Clone> Default for MinMaxQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Deterministic Timed Delay Queue popping all entries whose `due_ms <= now_ms`.
+pub struct DelayQueue<K: Ord + Clone> {
+    heap: IndexedMinHeap<K, u64>,
+}
+
+impl<K: Ord + Clone> DelayQueue<K> {
+    pub fn new() -> DelayQueue<K> {
+        DelayQueue {
+            heap: IndexedMinHeap::new(),
+        }
+    }
+
+    pub fn schedule(&mut self, id: K, due_ms: u64) {
+        self.heap.push_or_update(id, due_ms);
+    }
+
+    pub fn cancel(&mut self, id: &K) -> bool {
+        self.heap.remove(id).is_some()
+    }
+
+    pub fn drain_due(&mut self, now_ms: u64) -> Vec<K> {
+        let mut out = Vec::new();
+        while let Some((_, &due)) = self.heap.peek() {
+            if due <= now_ms {
+                out.push(self.heap.pop_min().unwrap().0);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+}
+
+impl<K: Ord + Clone> Default for DelayQueue<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_heap_quad_heap_minmax_and_delay_queue() {
+        let mut ih: IndexedMinHeap<&str, u64> = IndexedMinHeap::new();
+        ih.push_or_update("job-a", 50);
+        ih.push_or_update("job-b", 30);
+        ih.push_or_update("job-c", 40);
+        // Decrease key of job-a to top priority
+        assert_eq!(ih.push_or_update("job-a", 10), Some(50));
+        assert_eq!(ih.remove(&"job-b"), Some(30));
+        assert_eq!(ih.pop_min(), Some(("job-a", 10)));
+        assert_eq!(ih.pop_min(), Some(("job-c", 40)));
+
+        let mut qh = QuadMinHeap::new();
+        for v in [9, 1, 7, 3, 5, 2, 8, 4, 6, 0] {
+            qh.push(v);
+        }
+        let mut sorted = Vec::new();
+        while let Some(v) = qh.pop() {
+            sorted.push(v);
+        }
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        let mut mm = MinMaxQueue::new();
+        for v in [10, 50, 20, 50, 5] {
+            mm.push(v);
+        }
+        assert_eq!(mm.pop_min(), Some(5));
+        assert_eq!(mm.pop_max(), Some(50));
+        assert_eq!(mm.pop_max(), Some(50));
+
+        let mut dq = DelayQueue::new();
+        dq.schedule(101u64, 500);
+        dq.schedule(102u64, 200);
+        dq.schedule(103u64, 300);
+        assert!(dq.cancel(&103));
+        assert_eq!(dq.drain_due(400), vec![102]);
+        assert_eq!(dq.drain_due(600), vec![101]);
+    }
+}
